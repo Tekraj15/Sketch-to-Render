@@ -1,0 +1,20 @@
+# Edge CFG check (CHG-20261014-02): identical to edge_coreml_app_defaults.yaml except guidance 1.5,
+# which turns classifier-free guidance on (batch 2) and makes the negative prompt active.
+name: edge_coreml_cfg15
+engine:
+  type: coreml
+  options:
+    model_dir: models/coreml
+    controlnet_backend: coreml   # CHG-20261014-01; edge_coreml_cn_pytorch.yaml pins the old PyTorch path
+    compute_unit: CPU_AND_NE     # same unit for every Core ML model (mixing units thrashes the ANE)
+params:
+  steps: 4
+  guidance: 1.5
+  control_scale: 1.0
+  negative_prompt: "low quality, bad anatomy, blurry"
+control_mode: auto        # app_draw on main; uses the import path once it is merged
+canvas: 512
+seeds: [0, 1, 2, 3]
+warmup: 1
+manifest: eval/sketchbench/manifest.jsonl
+app_path: app.py

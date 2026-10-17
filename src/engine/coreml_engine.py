@@ -6,6 +6,7 @@ import logging
 import numpy as np
 from diffusers import StableDiffusionControlNetPipeline, ControlNetModel, LCMScheduler
 from diffusers.models.controlnet import ControlNetOutput
+from diffusers.models.unets.unet_2d_condition import UNet2DConditionOutput
 from python_coreml_stable_diffusion.coreml_model import CoreMLModel
 from PIL import Image
 
@@ -27,7 +28,7 @@ def safe_predict(coreml_wrapper, inputs):
     raise AttributeError(f"Could not find .predict() on {type(coreml_wrapper)}")
 
 
-def sanitize_input(val, target_meta, do_pad):
+def sanitize_input(val, target_meta):
     target_shape = target_meta["shape"]
     target_dtype_str = target_meta["dtype"]
     target_dtype = np.float16 if "float16" in str(target_dtype_str) else np.float32
@@ -36,10 +37,12 @@ def sanitize_input(val, target_meta, do_pad):
     if torch.is_tensor(val) and val.ndim == 0: val = val.unsqueeze(0)
     if isinstance(val, np.ndarray) and val.ndim == 0: val = np.expand_dims(val, 0)
 
-    # 2. Batch Padding
-    if do_pad and target_shape[0] == 2:
-        if torch.is_tensor(val) and val.shape[0] == 1: val = torch.cat([val, val])
-        elif isinstance(val, np.ndarray) and val.shape[0] == 1: val = np.concatenate([val, val])
+    # 2. Batch Broadcast: any batch-1 input (incl. the scalar timestep) is repeated to the
+    # compiled batch. Under CFG the latents already arrive as batch 2 but the timestep is
+    # still a scalar, so this must not depend on whether the sample itself was padded.
+    target_batch = target_shape[0]
+    if target_batch > 1 and val.shape[0] == 1:
+        val = torch.cat([val] * target_batch) if torch.is_tensor(val) else np.concatenate([val] * target_batch)
 
     # 3. Torch -> Numpy
     if torch.is_tensor(val): val = val.detach().cpu().numpy()
@@ -63,22 +66,66 @@ def sanitize_input(val, target_meta, do_pad):
     return val
 
 
-def prepare_inputs(model_meta, inputs_pool, do_pad):
+def prepare_inputs(model_meta, inputs_pool):
     prepared = {}
     for k in model_meta:
         if k in inputs_pool:
             val = inputs_pool[k]
-            prepared[k] = sanitize_input(val, model_meta[k], do_pad)
+            prepared[k] = sanitize_input(val, model_meta[k])
         else:
             meta = model_meta[k]
             prepared[k] = np.zeros(meta["shape"], dtype=np.float32)
     return prepared
 
 
-def needs_batch_pad(coreml_model, sample):
-    """The models are compiled for batch 2 (CFG); at guidance <= 1 the pipeline sends batch 1."""
-    meta = coreml_model.expected_inputs.get("sample")
-    return bool(meta) and meta["shape"][0] == 2 and sample.shape[0] == 1
+class CoreMLChunkedUNetWrapper(nn.Module):
+    """
+    Runs the two compiled UNet chunks behind the diffusers UNet call contract. The chunks are
+    compiled for batch 2 (CFG): at guidance <= 1 the pipeline sends batch 1, which is broadcast
+    up and sliced back here; under CFG the batch-2 [uncond, cond] input passes straight through.
+    The pipeline calls `unet(..., return_dict=False)[0]`, so a tuple must be returned.
+    """
+
+    def __init__(self, chunk1, chunk2):
+        super().__init__()
+        self.chunk1 = chunk1
+        self.chunk2 = chunk2
+        self.register_buffer("dummy", torch.empty(0))
+        self.config = type('Config', (), {
+            'sample_size': 64, 'in_channels': 4, 'time_cond_proj_dim': None,
+            'addition_embed_type': None, 'class_embed_type': None, 'encoder_hid_dim': None,
+            'encoder_hid_dim_type': None, 'cross_attention_dim': 768
+        })()
+
+    @property
+    def device(self): return torch.device("cpu")
+    @property
+    def dtype(self): return torch.float32
+
+    def forward(self, sample, timestep, encoder_hidden_states, return_dict=True, **kwargs):
+        inputs_pool = {
+            "sample": sample,
+            "timestep": timestep,
+            "encoder_hidden_states": encoder_hidden_states
+        }
+
+        if "down_block_additional_residuals" in kwargs:
+            for i, res in enumerate(kwargs["down_block_additional_residuals"]):
+                inputs_pool[f"additional_residual_{i}"] = res
+        if "mid_block_additional_residual" in kwargs:
+            inputs_pool["additional_residual_12"] = kwargs["mid_block_additional_residual"]
+
+        chunk1_inputs = prepare_inputs(self.chunk1.expected_inputs, inputs_pool)
+        out1 = safe_predict(self.chunk1, chunk1_inputs)
+
+        inputs_pool.update(out1)
+        chunk2_inputs = prepare_inputs(self.chunk2.expected_inputs, inputs_pool)
+        res = safe_predict(self.chunk2, chunk2_inputs)
+
+        noise_pred = torch.from_numpy(list(res.values())[0][:sample.shape[0]])
+        if not return_dict:
+            return (noise_pred,)
+        return UNet2DConditionOutput(sample=noise_pred)
 
 
 class CoreMLControlNetWrapper(ControlNetModel):
@@ -118,9 +165,7 @@ class CoreMLControlNetWrapper(ControlNetModel):
             "encoder_hidden_states": encoder_hidden_states,
             "controlnet_cond": controlnet_cond,
         }
-        do_pad = needs_batch_pad(self.coreml_model, sample)
-        out = safe_predict(self.coreml_model,
-                           prepare_inputs(self.coreml_model.expected_inputs, inputs_pool, do_pad))
+        out = safe_predict(self.coreml_model, prepare_inputs(self.coreml_model.expected_inputs, inputs_pool))
 
         batch = sample.shape[0]
         residuals = [torch.from_numpy(np.asarray(out[f"additional_residual_{i}"][:batch], dtype=np.float32))
@@ -235,50 +280,6 @@ class CoreMLEngine:
             self.pipe.vae.decode = CoreMLVAEDecoderWrapper(CoreMLModel(vae_dec_path, compute_unit)).decode
 
         # --- COMPONENT 3: UNET (CHUNKED) ---
-        class CoreMLChunkedUNetWrapper(nn.Module):
-            def __init__(self, chunk1, chunk2):
-                super().__init__()
-                self.chunk1 = chunk1
-                self.chunk2 = chunk2
-                self.register_buffer("dummy", torch.empty(0))
-                self.config = type('Config', (), {
-                    'sample_size': 64, 'in_channels': 4, 'time_cond_proj_dim': None,
-                    'addition_embed_type': None, 'class_embed_type': None, 'encoder_hid_dim': None,
-                    'encoder_hid_dim_type': None, 'cross_attention_dim': 768
-                })()
-            
-            @property
-            def device(self): return torch.device("cpu")
-            @property
-            def dtype(self): return torch.float32
-
-            def forward(self, sample, timestep, encoder_hidden_states, **kwargs):
-                inputs_pool = {
-                    "sample": sample,
-                    "timestep": timestep,
-                    "encoder_hidden_states": encoder_hidden_states
-                }
-
-                if "down_block_additional_residuals" in kwargs:
-                    for i, res in enumerate(kwargs["down_block_additional_residuals"]):
-                        inputs_pool[f"additional_residual_{i}"] = res
-                if "mid_block_additional_residual" in kwargs:
-                    inputs_pool["additional_residual_12"] = kwargs["mid_block_additional_residual"]
-
-                do_pad = needs_batch_pad(self.chunk1, sample)
-
-                chunk1_inputs = prepare_inputs(self.chunk1.expected_inputs, inputs_pool, do_pad)
-                out1 = safe_predict(self.chunk1, chunk1_inputs)
-
-                inputs_pool.update(out1)
-                chunk2_inputs = prepare_inputs(self.chunk2.expected_inputs, inputs_pool, do_pad)
-                res = safe_predict(self.chunk2, chunk2_inputs)
-                
-                final_out = list(res.values())[0]
-                if do_pad and final_out.shape[0] == 2: final_out = final_out[:1]
-                
-                return torch.from_numpy(final_out)
-
         if os.path.exists(unet_c1_path) and os.path.exists(unet_c2_path):
             print("   ↳ Swapping UNet (Chunked)...")
             c1 = CoreMLModel(unet_c1_path, compute_unit)

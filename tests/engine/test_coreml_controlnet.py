@@ -6,7 +6,7 @@ from diffusers.models.controlnet import ControlNetOutput
 
 from src.engine import coreml_engine
 from src.engine.coreml_engine import (CoreMLControlNetWrapper, CoreMLEngine, NUM_DOWN_RESIDUALS,
-                                      needs_batch_pad, sanitize_input)
+                                      sanitize_input)
 
 CONFIG = {"_class_name": "ControlNetModel", "global_pool_conditions": False, "in_channels": 4}
 
@@ -37,22 +37,26 @@ def _inputs(batch):
 
 # ---------- shared helpers ----------
 def test_sanitize_scalar_timestep_is_expanded_padded_and_cast():
-    out = sanitize_input(torch.tensor(759.0), {"shape": [2], "dtype": "float16"}, do_pad=True)
+    out = sanitize_input(torch.tensor(759.0), {"shape": [2], "dtype": "float16"})
     assert out.shape == (2,) and out.dtype == np.float16 and np.all(out == 759)
 
 
 def test_sanitize_text_embeddings_to_ane_layout():
     ehs = torch.randn(1, 77, 768)
-    out = sanitize_input(ehs, {"shape": [2, 768, 1, 77], "dtype": "float16"}, do_pad=True)
+    out = sanitize_input(ehs, {"shape": [2, 768, 1, 77], "dtype": "float16"})
     assert out.shape == (2, 768, 1, 77)
     np.testing.assert_allclose(out[0, :, 0, 5], ehs[0, 5].numpy().astype(np.float16))
 
 
-def test_needs_batch_pad():
-    fake = FakeCoreMLControlNet(batch=2)
-    assert needs_batch_pad(fake, torch.zeros(1, 4, 64, 64))
-    assert not needs_batch_pad(fake, torch.zeros(2, 4, 64, 64))
-    assert not needs_batch_pad(FakeCoreMLControlNet(batch=1), torch.zeros(1, 4, 64, 64))
+def test_sanitize_keeps_a_full_cfg_batch_unchanged():
+    ehs = torch.stack([torch.zeros(77, 768), torch.ones(77, 768)])   # [uncond, cond]
+    out = sanitize_input(ehs, {"shape": [2, 768, 1, 77], "dtype": "float16"})
+    assert out.shape == (2, 768, 1, 77) and np.all(out[0] == 0) and np.all(out[1] == 1)
+
+
+def test_sanitize_leaves_batch_one_targets_alone():
+    out = sanitize_input(torch.tensor(759.0), {"shape": [1], "dtype": "float32"})
+    assert out.shape == (1,)
 
 
 # ---------- wrapper ----------
