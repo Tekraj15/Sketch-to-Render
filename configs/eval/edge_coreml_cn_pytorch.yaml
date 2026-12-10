@@ -7,7 +7,9 @@ engine:
   options:
     model_dir: models/coreml
     controlnet_backend: pytorch
-    compute_unit: ALL            # the pre-change unit
+    compute_unit: ALL            # the pre-change unit, for every Core ML model
+    text_encoder_unit: ALL
+    vae_unit: ALL
 params:
   steps: 4
   guidance: 1.0

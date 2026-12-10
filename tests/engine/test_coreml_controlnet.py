@@ -122,7 +122,51 @@ def test_engine_rejects_unknown_compute_unit(tmp_path):
         CoreMLEngine(model_dir=str(tmp_path), compute_unit="NE_ONLY")
 
 
-def test_engine_defaults_to_cpu_and_ne_for_every_model(tmp_path, monkeypatch):
+def test_engine_rejects_unknown_component_units(tmp_path):
+    with pytest.raises(ValueError, match="vae_unit"):
+        CoreMLEngine(model_dir=str(tmp_path), vae_unit="GPU")
+    with pytest.raises(ValueError, match="text_encoder_unit"):
+        CoreMLEngine(model_dir=str(tmp_path), text_encoder_unit="NE")
+
+
+def _fake_engine_build(tmp_path, monkeypatch, **engine_kwargs):
+    """Run CoreMLEngine.__init__ end to end with no models: records {model file: compute unit}."""
+    from types import SimpleNamespace
+    from diffusers import LCMScheduler
+    prefix = "Stable_Diffusion_version_runwayml_stable-diffusion-v1-5_"
+    for name in ("ControlNet", f"{prefix}text_encoder", f"{prefix}vae_decoder",
+                 f"{prefix}unet_chunk1", f"{prefix}unet_chunk2"):
+        (tmp_path / f"{name}.mlpackage").mkdir()
+    placed = {}
+
+    def fake_coreml_model(path, compute_unit):
+        placed[path.split("/")[-1].replace(prefix, "")] = compute_unit
+        return FakeCoreMLControlNet(batch=2)
+
+    fake_pipe = SimpleNamespace(text_encoder=None, unet=None, vae=SimpleNamespace(decode=None),
+                                scheduler=SimpleNamespace(config=LCMScheduler().config))
+    fake_pipe.to = lambda device: fake_pipe
+    monkeypatch.setattr(coreml_engine, "CoreMLModel", fake_coreml_model)
+    monkeypatch.setattr(coreml_engine.StableDiffusionControlNetPipeline, "from_pretrained",
+                        staticmethod(lambda *a, **k: fake_pipe))
+    CoreMLEngine(model_dir=str(tmp_path), **engine_kwargs)
+    return placed
+
+
+def test_engine_default_placement_keeps_only_per_step_models_on_ane(tmp_path, monkeypatch):
+    placed = _fake_engine_build(tmp_path, monkeypatch)
+    assert placed == {"ControlNet.mlpackage": "CPU_AND_NE", "unet_chunk1.mlpackage": "CPU_AND_NE",
+                      "unet_chunk2.mlpackage": "CPU_AND_NE", "text_encoder.mlpackage": "CPU_ONLY",
+                      "vae_decoder.mlpackage": "CPU_AND_GPU"}
+
+
+def test_engine_compute_unit_moves_unet_and_controlnet_together(tmp_path, monkeypatch):
+    placed = _fake_engine_build(tmp_path, monkeypatch, compute_unit="ALL", vae_unit="CPU_AND_NE")
+    assert placed["ControlNet.mlpackage"] == placed["unet_chunk1.mlpackage"] == placed["unet_chunk2.mlpackage"] == "ALL"
+    assert placed["vae_decoder.mlpackage"] == "CPU_AND_NE" and placed["text_encoder.mlpackage"] == "CPU_ONLY"
+
+
+def test_engine_defaults_controlnet_to_cpu_and_ne(tmp_path, monkeypatch):
     units = []
 
     class StopAfterControlNet(Exception):
@@ -149,7 +193,10 @@ def test_harness_forwards_controlnet_backend(monkeypatch):
 
     monkeypatch.setattr(coreml_engine, "CoreMLEngine", Spy)
     from src.evaluation.engines import build_engine
-    build_engine("coreml", {"model_dir": "m", "controlnet_backend": "pytorch", "compute_unit": "ALL"})
-    assert seen == {"model_dir": "m", "controlnet_backend": "pytorch", "compute_unit": "ALL"}
+    build_engine("coreml", {"model_dir": "m", "controlnet_backend": "pytorch", "compute_unit": "ALL",
+                            "text_encoder_unit": "CPU_AND_NE", "vae_unit": "CPU_AND_NE"})
+    assert seen == {"model_dir": "m", "controlnet_backend": "pytorch", "compute_unit": "ALL",
+                    "text_encoder_unit": "CPU_AND_NE", "vae_unit": "CPU_AND_NE"}
     build_engine("coreml", {})
-    assert seen["controlnet_backend"] == "coreml" and seen["compute_unit"] == "CPU_AND_NE"
+    assert (seen["controlnet_backend"], seen["compute_unit"], seen["text_encoder_unit"], seen["vae_unit"]) == \
+        ("coreml", "CPU_AND_NE", "CPU_ONLY", "CPU_AND_GPU")

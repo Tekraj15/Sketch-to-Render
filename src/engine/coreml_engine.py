@@ -180,14 +180,23 @@ class CoreMLControlNetWrapper(ControlNetModel):
 
 class CoreMLEngine:
     def __init__(self, hf_repo_id="tekraj/sketch-render-coreml", model_dir="models/coreml",
-                 controlnet_backend="coreml", compute_unit="CPU_AND_NE"):
+                 controlnet_backend="coreml", compute_unit="CPU_AND_NE",
+                 text_encoder_unit="CPU_ONLY", vae_unit="CPU_AND_GPU"):
+        # compute_unit drives the per-step UNet + ControlNet pair, which must share a unit
+        # (mixing them made the two contend for the ANE). The once-per-render text encoder
+        # and VAE decoder default off the ANE: ANE models are wired into RAM (the VAE alone
+        # pins ~0.55 GB), which starves an 8 GB Mac; on CPU / GPU their memory stays reclaimable.
         print(f" ** Initializing CoreML Engine (Frankenstein Mode)...")
         if controlnet_backend not in CONTROLNET_BACKENDS:
             raise ValueError(f"controlnet_backend {controlnet_backend!r} not in {CONTROLNET_BACKENDS}")
-        if compute_unit not in COMPUTE_UNITS:
-            raise ValueError(f"compute_unit {compute_unit!r} not in {COMPUTE_UNITS}")
+        for name, unit in (("compute_unit", compute_unit), ("text_encoder_unit", text_encoder_unit),
+                           ("vae_unit", vae_unit)):
+            if unit not in COMPUTE_UNITS:
+                raise ValueError(f"{name} {unit!r} not in {COMPUTE_UNITS}")
         self.controlnet_backend = controlnet_backend
         self.compute_unit = compute_unit
+        self.text_encoder_unit = text_encoder_unit
+        self.vae_unit = vae_unit
 
         self._restore_apple_filenames(model_dir)
 
@@ -248,7 +257,7 @@ class CoreMLEngine:
 
         if os.path.exists(text_enc_path):
             print(" ** Swapping Text Encoder...")
-            self.pipe.text_encoder = CoreMLTextEncoderWrapper(CoreMLModel(text_enc_path, compute_unit))
+            self.pipe.text_encoder = CoreMLTextEncoderWrapper(CoreMLModel(text_enc_path, text_encoder_unit))
 
         # --- COMPONENT 2: VAE DECODER ---
         class CoreMLVAEDecoderWrapper(nn.Module):
@@ -277,7 +286,7 @@ class CoreMLEngine:
 
         if os.path.exists(vae_dec_path):
             print(" ** Swapping VAE Decoder...")
-            self.pipe.vae.decode = CoreMLVAEDecoderWrapper(CoreMLModel(vae_dec_path, compute_unit)).decode
+            self.pipe.vae.decode = CoreMLVAEDecoderWrapper(CoreMLModel(vae_dec_path, vae_unit)).decode
 
         # --- COMPONENT 3: UNET (CHUNKED) ---
         if os.path.exists(unet_c1_path) and os.path.exists(unet_c2_path):
