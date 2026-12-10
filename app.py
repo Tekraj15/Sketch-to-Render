@@ -25,44 +25,52 @@ engine = CoreMLEngine(model_dir="models/coreml")
 
 preprocessor = Preprocessor()
 
-def process_sketch(sketch_data, prompt, neg_prompt, steps, guidance, control_scale, style_choice):
-    # --- 1. Safety Checks ---
-    if sketch_data is None: 
-        return None, "0ms"
+def process_sketch(sketch_data, upload_data, active_mode, input_mode, prompt, neg_prompt, steps, guidance, control_scale, style_choice):
+    # --- 1. Safety & Input Selection ---
     
-    # Handle Gradio Dict input safely
-    sketch_raw = sketch_data.get("composite") if isinstance(sketch_data, dict) else sketch_data
-    if sketch_raw is None: 
-        return None, "0ms"
-        
+    # Priority Logic based on Active Tab
+    control_image = None
+    
+    if active_mode == "tab_import":
+         # === IMPORT MODE ===
+         if upload_data is None: 
+             return None, "0ms", None
+         
+         # Use the new robust preprocessor for uploads
+         control_image = preprocessor.process_uploaded_sketch(
+             upload_data, 
+             input_mode=input_mode
+         )
+         
+    else:
+         # === DRAW MODE (Default) ===
+         if sketch_data is None:
+             return None, "0ms", None
+             
+         # Handle Gradio Dict input safely
+         sketch_raw = sketch_data.get("composite") if isinstance(sketch_data, dict) else sketch_data
+         if sketch_raw is None: return None, "0ms"
+         
+         #--2. Preprocessing(Standard Preprocessing)
+         control_image = preprocessor.process_sketch_input(sketch_raw)
+         
+         # --- 3. CRITICAL ACCURACY FIX: Invert Colors ---
+         # Sketch is Black-on-White. ControlNet needs White-on-Black.
+         # CRITICAL FIX for Draw Mode: Always Invert (Black-on-White -> White-on-Black)
+         if control_image.mode == 'RGBA':
+            background = Image.new("RGB", control_image.size, (255, 255, 255))
+            background.paste(control_image, mask=control_image.split()[3])
+            control_image = background
+         elif control_image.mode != 'RGB':
+            control_image = control_image.convert("RGB")
+            
+         # Apply Inversion
+         control_image = ImageOps.invert(control_image)
+
+    if control_image is None: return None, "0ms", None
+
     start_time = time.time()
     
-    # --- 2. Preprocessing (Standardize Size/Mode) ---
-    # This handles resizing to 512x512 and basic RGBA conversion
-    control_image = preprocessor.process_sketch_input(sketch_raw)
-    
-    # --- 3. CRITICAL ACCURACY FIX: Invert Colors ---
-    # Sketch is Black-on-White. ControlNet needs White-on-Black.
-    # We ensure it's RGB first (removing alpha if preprocessor didn't)
-    if control_image.mode == 'RGBA':
-        background = Image.new("RGB", control_image.size, (255, 255, 255))
-        background.paste(control_image, mask=control_image.split()[3])
-        control_image = background
-    elif control_image.mode != 'RGB':
-        control_image = control_image.convert("RGB")
-        
-    # Apply Inversion
-    control_image = ImageOps.invert(control_image)
-    
-    # --- 4. Style Prompt Logic ---
-    styles = {
-        "Minimalist": "modern minimalist design, clean lines, white studio background, 8k, architectural digest style",
-        "Cyberpunk": "cyberpunk automotive, neon lights, night city background, rain reflections, futuristic, glowing",
-        "Vintage": "vintage classic car, 1960s style, film grain, warm Kodak portra colors, retro poster aesthetic",
-        "Sketch": "highly detailed pencil sketch, technical drawing, blueprint style, white lines on blue paper",
-        "Hyper-Gloss": "professional automotive studio photography, 3-point lighting, dramatic shadows, 8k resolution, metallic paint, highly reflective surface, unreal engine 5 render"
-    }
-    # Add style to prompt if not 'None' or empty
     # --- 4. Style Prompt Logic ---
     styles = {
         "Minimalist (Arch)": "modern minimalist design, clean lines, white studio background, 8k, architectural digest style",
@@ -92,7 +100,7 @@ def process_sketch(sketch_data, prompt, neg_prompt, steps, guidance, control_sca
     )
     
     latency = f"{(time.time() - start_time):.2f}s"
-    return output, latency
+    return output, latency, control_image
 
 # --- CSS STYLING ---
 # 1. Button and containers
@@ -139,24 +147,49 @@ with gr.Blocks(title="Sketch-to-Render AI", css=combined_css, theme=gr.themes.So
     ### ***Fast Inference Design Studio powered by Stable Diffusion***
     """)
     
+    # --- STATE MANAGEMENT ---
+    # Tracks which tab is currently active to avoid priority conflicts
+    active_mode = gr.State(value="tab_draw")
+
     with gr.Row():
         # LEFT COLUMN: Controls
         with gr.Column(scale=4):
-            with gr.Group():
-                gr.Markdown("### 1. Sketch")
-                sketchpad = gr.Sketchpad(
-                    label="Draw Here", 
-                    type="numpy", 
-                    image_mode="RGBA",
-                    # COREML REQUIREMENT: Must be 512x512 to match compiled model
-                    canvas_size=(512, 512), 
-                    brush=gr.Brush(colors=["#000000"], default_size=4),
-                    elem_classes=["canvas-container"]
-                )
+            gr.Markdown("### 1. Input Source")
+            
+            with gr.Tabs() as tabs:
+                # TAB 1: DRAW
+                with gr.Tab("Draw Canvas", id="tab_draw") as tab_draw:
+                    sketchpad = gr.Sketchpad(
+                        label="Draw Here", 
+                        type="numpy", 
+                        image_mode="RGBA",
+                        canvas_size=(512, 512), 
+                        brush=gr.Brush(colors=["#000000"], default_size=4),
+                        elem_classes=["canvas-container"]
+                    )
+                
+                # TAB 2: IMPORT
+                with gr.Tab("Import Sketch", id="tab_import") as tab_import:
+                    upload_image = gr.Image(
+                        sources=["upload"], 
+                        type="pil", 
+                        label="Upload Sketch (Photo/Scan)",
+                        elem_id="upload_drop"
+                    )
+                    input_mode = gr.Dropdown(
+                        choices=["Digital Sketch", "Paper Sketch", "Real Photo"],
+                        value="Digital Sketch",
+                        label="Input Type",
+                        info="Digital: standard inversion. Paper: contrast boost + dilation. Real Photo: Canny edge detection."
+                    )
+
+            # Update State on Tab Select
+            tab_draw.select(lambda: "tab_draw", None, active_mode)
+            tab_import.select(lambda: "tab_import", None, active_mode)
 
             with gr.Group():
                 gr.Markdown("### 2. Style DNA")
-                style_dna = gr.Radio(
+                style_dna = gr.Dropdown(
                     choices=[
                         "Minimalist (Arch)", 
                         "Cyberpunk (Auto)", 
@@ -190,13 +223,29 @@ with gr.Blocks(title="Sketch-to-Render AI", css=combined_css, theme=gr.themes.So
         # RIGHT COLUMN: Output
         with gr.Column(scale=6):
             gr.Markdown("### 3. Visualization")
-            output_render = gr.Image(label="Final Render", type="pil", interactive=False)
+            
+            with gr.Tabs():
+                with gr.Tab("Final Render"):
+                    output_render = gr.Image(label="Final Render", type="pil", interactive=False)
+                with gr.Tab("Debug: Model Input"):
+                    debug_image = gr.Image(label="Processed Sketch (What ControlNet Sees)", type="pil", interactive=False)
 
     # Event Wiring
     run_btn.click(
         fn=process_sketch,
-        inputs=[sketchpad, prompt, neg_prompt, steps, guidance, control_scale, style_dna],
-        outputs=[output_render, latency_meter]
+        inputs=[
+            sketchpad, 
+            upload_image, 
+            active_mode, 
+            input_mode, 
+            prompt, 
+            neg_prompt, 
+            steps, 
+            guidance, 
+            control_scale, 
+            style_dna
+        ],
+        outputs=[output_render, latency_meter, debug_image]
     )
 
 if __name__ == "__main__":

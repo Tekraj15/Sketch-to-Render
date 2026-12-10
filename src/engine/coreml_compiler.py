@@ -55,7 +55,14 @@ def fuse_and_compile(base_model_id, controlnet_id, lcm_lora_id, output_dir="mode
     pipe.unload_lora_weights()
     
     temp_model_path = os.path.abspath("temp_fused_model")
-    if os.path.exists(temp_model_path): shutil.rmtree(temp_model_path)
+    if os.path.exists(temp_model_path):
+        try:
+            shutil.rmtree(temp_model_path)
+        except OSError:
+            # Fallback for transient macOS locking issues
+            import time
+            time.sleep(1)
+            shutil.rmtree(temp_model_path, ignore_errors=True)
     pipe.save_pretrained(temp_model_path, safe_serialization=True)
     print(f"   ↳ Fused model saved to {temp_model_path}")
 
@@ -100,7 +107,13 @@ def fuse_and_compile(base_model_id, controlnet_id, lcm_lora_id, output_dir="mode
     rename_models(output_dir)
     
     # Cleanup
-    if os.path.exists(temp_model_path): shutil.rmtree(temp_model_path)
+    if os.path.exists(temp_model_path):
+        try:
+            shutil.rmtree(temp_model_path)
+        except OSError:
+            import time
+            time.sleep(1)
+            shutil.rmtree(temp_model_path, ignore_errors=True)
     print(f"\n** SUCCESS!! All models compiled and renamed in {output_dir}")
 
 if __name__ == "__main__":
