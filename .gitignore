@@ -72,3 +72,5 @@ eval/runs/
 # Local model artifacts (compiled Core ML packages, fused-LoRA debug dumps) -- multi-GB, never committed
 models/
 debug_temp_model/
+
+artifacts/

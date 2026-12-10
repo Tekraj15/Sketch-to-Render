@@ -1,0 +1,6 @@
+pipeline:
+  base_model: runwayml/stable-diffusion-v1-5
+  controlnet_model: lllyasviel/sd-controlnet-canny
+  device: mps
+  distillation_type: none
+  lcm_lora_id: latent-consistency/lcm-lora-sdv1-5
